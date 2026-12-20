@@ -205,6 +205,8 @@ pub(crate) struct UdpSocketState {
     /// The interface the socket is bound to. Zero-sized without `iface-bind`.
     binding: IfaceBinding,
     rx_queue: BoundedDeque<Buf, UDP_RX_QUEUE_COUNT>,
+    /// Ingress datagrams for this socket dropped since it was created.
+    rx_dropped: u32,
     hop_limit: Option<u8>,
     /// The last ICMP error reported against this socket, with the remote address
     /// it is about. A single slot: a newer error overwrites an unread older one.
@@ -228,6 +230,7 @@ impl UdpSocketState {
             remote: ListenSocketAddr::UNSPECIFIED,
             binding: IfaceBinding::Any,
             rx_queue: BoundedDeque::new(),
+            rx_dropped: 0,
             hop_limit: None,
             #[cfg(feature = "icmp-errors")]
             pending_error: None,
@@ -245,10 +248,16 @@ impl UdpSocketState {
     pub(crate) fn rx_enqueue(&mut self, buf: Buf) {
         if self.rx_queue.push_back(buf).is_err() {
             trace!("udp: rx queue full, dropping packet");
+            self.count_rx_drop();
             return;
         }
         #[cfg(feature = "async")]
         self.rx_waker.wake();
+    }
+
+    /// Count one ingress datagram dropped before the application could read it.
+    pub(crate) fn count_rx_drop(&mut self) {
+        self.rx_dropped = self.rx_dropped.saturating_add(1);
     }
 
     /// Score this socket against an ingress datagram.
@@ -597,6 +606,15 @@ impl UdpSocket<'_, '_> {
             state.rx_waker.wake();
             state.tx_waker.wake();
         }
+    }
+
+    /// Ingress datagrams addressed to this socket that were dropped before it
+    /// could read them, because its receive queue was full or the stack had no
+    /// buffer to spare. Counted since the socket was created, across `close`,
+    /// and saturating, so a reader can report the drops a load caused.
+    #[inline]
+    pub fn rx_dropped(&self) -> u32 {
+        self.inner().rx_dropped
     }
 
     /// Check whether the socket is open (bound to a port).
@@ -1144,7 +1162,10 @@ impl Stack<'_> {
             // It waits for the application, so only with a buffer to spare.
             match self.inner.buffers.keep(buf) {
                 Ok(buf) => socket.rx_enqueue(buf),
-                Err(_) => trace!("udp: no buffer to spare, dropping packet"),
+                Err(_) => {
+                    trace!("udp: no buffer to spare, dropping packet");
+                    socket.count_rx_drop();
+                }
             }
             return;
         }
@@ -1951,6 +1972,7 @@ mod test {
             assert!(socket.recv().is_ok());
         }
         assert_eq!(socket.recv().err(), Some(RecvError::Exhausted));
+        assert_eq!(socket.rx_dropped(), 1);
     }
 
     #[test]
