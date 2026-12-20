@@ -471,17 +471,26 @@ impl NeighborCache {
             parked: None,
         };
         if let Err(entry) = self.storage.push(entry) {
-            // The cache is full, and we need to evict an entry. Prefer evicting
-            // stale entries, then resolved ones: evicting an in-progress resolution
-            // drops the packet parked on it.
+            // The cache is full, and we need to evict an entry. A resolved
+            // neighbor comes in with its address: it evicts stale entries,
+            // then resolved ones, since evicting an in-progress resolution
+            // drops the packet parked on it. A new resolution evicts another
+            // resolution first, so solicitations for addresses nobody answers
+            // cost one slot, never the neighbors already known (RFC 6583
+            // section 7.1).
+            let resolving = matches!(entry.state, State::Started { .. } | State::Incomplete { .. });
             let mut index = 0;
             let mut best = (u8::MAX, Instant::ZERO);
             for (i, probe) in self.storage.iter().enumerate() {
-                let rank = match probe.state {
-                    State::Stale { .. } => (0u8, Instant::ZERO),
-                    State::Reachable { expires_at, .. } => (1u8, expires_at),
-                    State::Incomplete { retrans_at, .. } => (2u8, retrans_at),
-                    State::Started { .. } => (3u8, Instant::ZERO),
+                let rank = match (resolving, probe.state) {
+                    (true, State::Started { .. }) => (0u8, Instant::ZERO),
+                    (true, State::Incomplete { retrans_at, .. }) => (0u8, retrans_at),
+                    (true, State::Stale { .. }) => (1u8, Instant::ZERO),
+                    (true, State::Reachable { expires_at, .. }) => (2u8, expires_at),
+                    (false, State::Stale { .. }) => (0u8, Instant::ZERO),
+                    (false, State::Reachable { expires_at, .. }) => (1u8, expires_at),
+                    (false, State::Incomplete { retrans_at, .. }) => (2u8, retrans_at),
+                    (false, State::Started { .. }) => (3u8, Instant::ZERO),
                 };
                 if rank < best {
                     best = rank;
@@ -909,6 +918,35 @@ mod test {
         assert_eq!(
             lookup_at(&mut cache, &key(MOCK_IP_ADDR_4), later),
             Answer::Found(HADDR_D)
+        );
+    }
+
+    /// New resolutions in a full cache replace each other before any resolved
+    /// neighbor (RFC 6583 section 7.1): a stream of solicitations for addresses
+    /// nobody answers costs one resolved entry, not the cache.
+    #[test]
+    fn test_resolutions_do_not_evict_resolved_neighbors() {
+        let mut cache = NeighborCache::new();
+        let addr = |hi: u8, lo: u8| {
+            let mut octets = MOCK_IP_ADDR_3.octets();
+            octets[14] = hi;
+            octets[15] = lo;
+            key(Ipv6Addr::from(octets))
+        };
+        for i in 0..NEIGHBOR_CACHE_COUNT {
+            cache.fill(addr(1, i as u8), HADDR_C, Instant::ZERO);
+        }
+        for i in 0..(2 * NEIGHBOR_CACHE_COUNT) {
+            cache.start_resolution(addr(2, i as u8), true);
+        }
+        let resolved = (0..NEIGHBOR_CACHE_COUNT)
+            .filter(|i| cache.lookup(&addr(1, *i as u8)).found())
+            .count();
+        assert_eq!(resolved, NEIGHBOR_CACHE_COUNT - 1);
+        // The latest resolution holds the one slot they share.
+        assert_eq!(
+            cache.lookup(&addr(2, (2 * NEIGHBOR_CACHE_COUNT - 1) as u8)),
+            Answer::Pending
         );
     }
 
