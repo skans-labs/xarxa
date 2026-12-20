@@ -1244,6 +1244,31 @@ impl<'d> Stack<'d> {
         &self.inner.neighbor_cache
     }
 
+    /// Whether a packet to `dst_addr` would leave now, without waiting for its
+    /// next hop to be resolved. When it would not, this starts the resolution a
+    /// send would start, without a packet to park: a caller whose packet carries
+    /// the time it is sent (an NTP or PTP reply) waits until this is true and
+    /// only then chooses that time. False when there is no route.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    pub fn next_hop_ready(&mut self, dst_addr: IpAddr) -> bool {
+        let Some(route) = self.tx_context().route(IfaceBinding::Any, &dst_addr) else {
+            return false;
+        };
+        #[cfg(feature = "loopback")]
+        if route.loopback {
+            return true;
+        }
+        let iface = self.ifaces.get_mut(route.iface.index());
+        #[cfg(feature = "medium-ip")]
+        if iface.medium() == Medium::Ip {
+            return true;
+        }
+        matches!(
+            self.inner.lookup_hardware_addr(iface, &dst_addr, route.next_hop),
+            NeighborLookup::Found(_)
+        )
+    }
+
     /// Access the neighbor cache for modification.
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     pub fn neighbor_cache_mut(&mut self) -> &mut NeighborCache {
@@ -7838,6 +7863,31 @@ pub(crate) mod test {
     }
 
     const OTHER_HW: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 0x02]);
+
+    /// Asking whether the next hop is ready starts its resolution like a send
+    /// would, once and with no packet parked, and turns true when the neighbor
+    /// answers. A destination with no route is never ready.
+    #[test]
+    fn test_next_hop_ready_resolves_without_a_packet() {
+        let (mut stack, rx, tx) = test_stack(Medium::Ethernet);
+        assert!(!stack.next_hop_ready(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1).into()));
+        assert!(tx.borrow().is_empty());
+
+        assert!(!stack.next_hop_ready(NA_TARGET.into()));
+        assert_eq!(tx.borrow().len(), 1);
+        assert!(!stack.next_hop_ready(NA_TARGET.into()));
+        assert_eq!(tx.borrow().len(), 1);
+        let key = (IfaceHandle::new(0), IpAddr::from(NA_TARGET));
+        assert!(!stack.inner.neighbor_cache.has_parked(&key));
+
+        let flags = NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE;
+        inject(
+            &mut stack,
+            &rx,
+            neighbor_advert(NA_SRC, OUR_V6, NA_TARGET, flags, Some(NA_LLADDR)),
+        );
+        assert!(stack.next_hop_ready(NA_TARGET.into()));
+    }
 
     /// Forwarded traffic never names the gateway, so a unicast frame from the
     /// gateway's link address confirms the gateway's entry: it stays reachable
