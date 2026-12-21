@@ -22,6 +22,11 @@ features = ["async"]  # default features
 target = "x86_64-unknown-linux-gnu"
 
 [features]
+# Claim pool slots inside a critical section instead of with an atomic
+# compare-and-swap, for a pool placed in memory where exclusive accesses
+# never succeed (e.g. STM32N6 non-cacheable SRAM: no exclusive monitor on
+# the bus, so the claim would retry forever).
+pool-critical-section = ["dep:critical-section"]
 # All features are enabled by default, except serde and embedded-specific ones (like `defmt`)
 default = [
     "alloc",
@@ -479,6 +484,7 @@ libc = { version = "0.2", optional = true }
 defmt = { version = "1", optional = true, features = ["ip_in_core"] }
 log = { version = "0.4", optional = true }
 serde = { version = "1.0.222", optional = true, default-features = false }
+critical-section = { version = "1", optional = true }
 
 # Targets with atomic load/store but no atomic read-modify-write
 # (e.g. thumbv6m) take a critical section around pool allocation instead.
@@ -486,6 +492,7 @@ serde = { version = "1.0.222", optional = true, default-features = false }
 critical-section = "1"
 
 [dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
 env_logger = "0.11"
 rand = "0.8"
 paste = "1.0"

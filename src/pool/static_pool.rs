@@ -93,7 +93,7 @@ where
     }
 
     /// Claim a free slot: the first clear flag from `next` on, set with a CAS.
-    #[cfg(target_has_atomic = "8")]
+    #[cfg(all(target_has_atomic = "8", not(feature = "pool-critical-section")))]
     fn claim(&self) -> Option<usize> {
         // Acquire pairs with the Release in `free`: the previous owner's writes to
         // the slot are done before ours start.
@@ -108,10 +108,11 @@ where
     /// Claim a free slot: the first clear flag from `next` on.
     ///
     /// For targets with atomic load/store but no atomic read-modify-write (e.g.
-    /// thumbv6m): the whole scan runs inside a critical section, so a plain load
-    /// and store can't race another `claim`. `free` needs none: it only clears a
-    /// set flag, and `claim` only sets a clear one.
-    #[cfg(not(target_has_atomic = "8"))]
+    /// thumbv6m), and for pools in memory where exclusive accesses fail
+    /// (`pool-critical-section`): the whole scan runs inside a critical
+    /// section, so a plain load and store can't race another `claim`. `free`
+    /// needs none: it only clears a set flag, and `claim` only sets a clear one.
+    #[cfg(any(not(target_has_atomic = "8"), feature = "pool-critical-section"))]
     fn claim(&self) -> Option<usize> {
         critical_section::with(|_| {
             // Acquire pairs with the Release in `free`, as in the atomic version.
