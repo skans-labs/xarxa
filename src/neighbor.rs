@@ -157,7 +157,16 @@ pub enum NeighborState {
 /// [`Stack::neighbor_cache_mut`]: crate::Stack::neighbor_cache_mut
 #[derive(Debug)]
 pub struct NeighborCache {
+    /// Sorted by key: every received frame looks its sender up.
     storage: BoundedVec<Entry, NEIGHBOR_CACHE_COUNT>,
+    /// No timer of an entry is due before this, and `None` is no timer at all. It can
+    /// be early, since a refresh moves an expiry back without a look at the others.
+    next_due: Option<Instant>,
+    /// Whether a resolution started since the last [`expire`](Self::expire), which
+    /// sets its timer.
+    started: bool,
+    /// Whether a resolved neighbor may still hold a parked packet.
+    resolved_parked: bool,
 }
 
 /// An entry of the [`NeighborCache`].
@@ -172,6 +181,11 @@ struct Entry {
     parked: Option<Buf>,
 }
 
+/// Bring `due` forward to `deadline`, if that is sooner.
+fn sooner(due: &mut Option<Instant>, deadline: Instant) {
+    *due = Some(due.map_or(deadline, |due| due.min(deadline)));
+}
+
 impl NeighborCache {
     /// Neighbor entry lifetime, in milliseconds.
     pub(crate) const ENTRY_LIFETIME: Duration = Duration::from_millis(60_000);
@@ -180,6 +194,9 @@ impl NeighborCache {
     pub(crate) fn new() -> Self {
         Self {
             storage: BoundedVec::new(),
+            next_due: None,
+            started: false,
+            resolved_parked: false,
         }
     }
 
@@ -200,7 +217,7 @@ impl NeighborCache {
     /// Whether the cache has an entry for a neighbor, in any state.
     #[cfg(all(feature = "medium-ethernet", feature = "ipv4"))]
     pub(crate) fn contains(&self, key: &Key) -> bool {
-        self.storage.iter().any(|entry| entry.key == *key)
+        self.position(key).is_ok()
     }
 
     /// Create an INCOMPLETE entry for a neighbor, starting address resolution.
@@ -235,6 +252,9 @@ impl NeighborCache {
         timestamp: Instant,
         cursor: &mut usize,
     ) -> Option<ProbeEvent> {
+        if self.next_due.is_none_or(|due| timestamp < due) {
+            return None;
+        }
         while let Some(entry) = self.storage.get_mut(*cursor) {
             let (entry_iface, addr) = entry.key;
             match entry.state {
@@ -243,8 +263,8 @@ impl NeighborCache {
                     retrans_at,
                 } if entry_iface == iface && timestamp >= retrans_at => {
                     if probes_sent >= MAX_MULTICAST_SOLICIT {
-                        // The last entry moves into `cursor`; examine it next.
-                        let entry = self.storage.swap_remove(*cursor);
+                        // The next entry moves into `cursor`.
+                        let entry = self.storage.remove(*cursor);
                         return Some(ProbeEvent::Failed(addr, entry.parked));
                     }
                     *cursor += 1;
@@ -277,14 +297,21 @@ impl NeighborCache {
     /// up, and at its end, after everything that can start a resolution or fill
     /// an entry. Only the end call's deadline counts.
     pub(crate) fn expire(&mut self, clock: &mut Clock) {
+        if !self.started && self.next_due.is_none_or(|due| !clock.expired(due)) {
+            return;
+        }
+        self.started = false;
+        let mut next_due = None;
         for entry in self.storage.iter_mut() {
             match entry.state {
                 State::Started { sent } => {
                     // A first solicitation that didn't go out is tried again soon.
                     let delay = if sent { RETRANS_TIMER } else { POOL_RETRY_DELAY };
+                    let retrans_at = clock.after(delay);
+                    sooner(&mut next_due, retrans_at);
                     entry.state = State::Incomplete {
                         probes_sent: sent as u8,
-                        retrans_at: clock.after(delay),
+                        retrans_at,
                     }
                 }
                 // A due one is retransmitted per interface, after the start call.
@@ -293,6 +320,7 @@ impl NeighborCache {
                 // device.
                 State::Incomplete { retrans_at, .. } => {
                     clock.expired(retrans_at);
+                    sooner(&mut next_due, retrans_at);
                 }
                 State::Reachable {
                     hardware_addr,
@@ -307,11 +335,14 @@ impl NeighborCache {
                                 entry.key.1
                             );
                         }
+                    } else {
+                        sooner(&mut next_due, expires_at);
                     }
                 }
                 State::Stale { .. } => {}
             }
         }
+        self.next_due = next_due;
     }
 
     pub(crate) fn reset_expiry_if_existing(
@@ -324,10 +355,12 @@ impl NeighborCache {
             && let State::Reachable { hardware_addr, .. } | State::Stale { hardware_addr } = *state
             && source_hardware_addr == hardware_addr
         {
+            let expires_at = timestamp + Self::ENTRY_LIFETIME;
             *state = State::Reachable {
                 hardware_addr,
-                expires_at: timestamp + Self::ENTRY_LIFETIME,
+                expires_at,
             };
+            sooner(&mut self.next_due, expires_at);
         }
     }
 
@@ -426,8 +459,8 @@ impl NeighborCache {
     ///
     /// Removing an entry drops the packet parked on it, if any.
     pub fn remove(&mut self, iface: IfaceHandle, addr: IpAddr) -> Option<Neighbor> {
-        let index = self.storage.iter().position(|entry| entry.key == (iface, addr))?;
-        Some(self.storage.swap_remove(index).neighbor())
+        let index = self.position(&(iface, addr)).ok()?;
+        Some(self.storage.remove(index).neighbor())
     }
 
     /// Keep only the entries for which `f` returns true.
@@ -464,16 +497,28 @@ impl NeighborCache {
     /// Set the state of a neighbor's entry, creating it if there is none. An
     /// existing entry keeps its parked packet.
     fn insert_state(&mut self, key: Key, state: State) {
-        if let Some(entry) = self.get_state_mut(&key) {
-            *entry = state;
-            return;
+        match state {
+            // The next `expire` sets its timer.
+            State::Started { .. } => self.started = true,
+            State::Incomplete { retrans_at, .. } => sooner(&mut self.next_due, retrans_at),
+            State::Reachable { expires_at, .. } => sooner(&mut self.next_due, expires_at),
+            State::Stale { .. } => {}
         }
+        let index = match self.position(&key) {
+            Ok(index) => {
+                let entry = &mut self.storage[index];
+                entry.state = state;
+                self.resolved_parked |= entry.parked.is_some() && matches!(state, State::Reachable { .. });
+                return;
+            }
+            Err(index) => index,
+        };
         let entry = Entry {
             key,
             state,
             parked: None,
         };
-        if let Err(entry) = self.storage.push(entry) {
+        if let Err(entry) = self.storage.insert(index, entry) {
             // The cache is full, and we need to evict an entry. A resolved
             // neighbor comes in with its address: it evicts stale entries,
             // then resolved ones, since evicting an in-progress resolution
@@ -482,7 +527,7 @@ impl NeighborCache {
             // cost one slot, never the neighbors already known (RFC 6583
             // section 7.1).
             let resolving = matches!(entry.state, State::Started { .. } | State::Incomplete { .. });
-            let mut index = 0;
+            let mut evicted = 0;
             let mut best = (u8::MAX, Instant::ZERO);
             for (i, probe) in self.storage.iter().enumerate() {
                 let rank = match (resolving, probe.state) {
@@ -497,12 +542,18 @@ impl NeighborCache {
                 };
                 if rank < best {
                     best = rank;
-                    index = i;
+                    evicted = i;
                 }
             }
 
-            trace!("neighbor cache full, evicted {}", self.storage[index].key.1);
-            self.storage[index] = entry;
+            trace!("neighbor cache full, evicted {}", self.storage[evicted].key.1);
+            self.storage[evicted] = entry;
+            // Move it from the freed slot to its place in the order.
+            if evicted < index {
+                self.storage[evicted..index].rotate_left(1);
+            } else {
+                self.storage[index..=evicted].rotate_right(1);
+            }
         }
     }
 
@@ -524,23 +575,23 @@ impl NeighborCache {
 
     /// Whether a packet is parked on a neighbor.
     pub(crate) fn has_parked(&self, key: &Key) -> bool {
-        self.storage
-            .iter()
-            .any(|entry| entry.key == *key && entry.parked.is_some())
+        self.position(key)
+            .is_ok_and(|index| self.storage[index].parked.is_some())
     }
 
     /// The index of the first entry at or after `cursor` on `iface` whose
     /// neighbor is resolved and that holds a parked packet, for
     /// [`take_parked_at`](Self::take_parked_at).
-    pub(crate) fn next_resolved_parked(&self, iface: IfaceHandle, cursor: usize) -> Option<usize> {
-        self.storage
-            .iter()
-            .enumerate()
-            .skip(cursor)
-            .find(|(_, entry)| {
-                entry.key.0 == iface && entry.parked.is_some() && matches!(entry.state, State::Reachable { .. })
-            })
-            .map(|(index, _)| index)
+    pub(crate) fn next_resolved_parked(&mut self, iface: IfaceHandle, cursor: usize) -> Option<usize> {
+        if !self.resolved_parked {
+            return None;
+        }
+        let holds = |entry: &Entry| entry.parked.is_some() && matches!(entry.state, State::Reachable { .. });
+        let next = (cursor..self.storage.len()).find(|&i| self.storage[i].key.0 == iface && holds(&self.storage[i]));
+        if next.is_none() {
+            self.resolved_parked = self.storage.iter().any(holds);
+        }
+        next
     }
 
     /// Take the packet parked on the resolved neighbor at `index`, from
@@ -560,10 +611,7 @@ impl NeighborCache {
     }
 
     fn get_state(&self, key: &Key) -> Option<State> {
-        self.storage
-            .iter()
-            .find(|entry| entry.key == *key)
-            .map(|entry| entry.state)
+        self.position(key).ok().map(|index| self.storage[index].state)
     }
 
     fn get_state_mut(&mut self, key: &Key) -> Option<&mut State> {
@@ -571,7 +619,13 @@ impl NeighborCache {
     }
 
     fn get_mut(&mut self, key: &Key) -> Option<&mut Entry> {
-        self.storage.iter_mut().find(|entry| entry.key == *key)
+        let index = self.position(key).ok()?;
+        Some(&mut self.storage[index])
+    }
+
+    /// Where a neighbor's entry is, or where it would go.
+    fn position(&self, key: &Key) -> Result<usize, usize> {
+        self.storage.binary_search_by(|entry| entry.key.cmp(key))
     }
 }
 
@@ -622,6 +676,44 @@ mod test {
     }
 
     /// An 802.15.4 address is cached like an Ethernet one.
+    /// Every neighbor the cache holds is found by its key, whatever came and went.
+    #[test]
+    fn neighbors_are_found_after_evictions_and_removals() {
+        let mut cache = NeighborCache::new();
+        let hw = HardwareAddress::Ethernet(crate::wire::EthernetAddress([2, 0, 0, 0, 0, 1]));
+        let mut seed = 1u32;
+        for step in 0..20_000u32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let addr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, (seed >> 16) as u16 % 64));
+            let iface = if seed & 0x100 == 0 { IF_0 } else { IF_1 };
+            match seed >> 30 {
+                0 => drop(cache.remove(iface, addr)),
+                1 => cache.start_resolution((iface, addr), true),
+                _ => cache.fill((iface, addr), hw, Instant::from_millis(step)),
+            }
+            assert!(cache.storage.is_sorted_by(|a, b| a.key < b.key));
+            assert!(cache.iter().all(|held| cache.get(held.iface, held.addr) == Some(held)));
+        }
+    }
+
+    /// Prints what one refresh costs per received frame, by cache size. Run in release with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn refresh_cost_by_neighbors_known() {
+        for known in [8u16, 128, 1_000] {
+            let mut cache = NeighborCache::new();
+            let key = |n: u16| (IF_0, IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n)));
+            let hw = HardwareAddress::Ethernet(crate::wire::EthernetAddress([2, 0, 0, 0, 0, 1]));
+            (0..known).for_each(|n| cache.fill(key(n), hw, Instant::ZERO));
+            let start = std::time::Instant::now();
+            for n in 0..100_000u32 {
+                cache.reset_expiry_if_existing(key((n % u32::from(known)) as u16), hw, Instant::ZERO);
+            }
+            std::println!("{known} known: {} ns a frame", start.elapsed().as_nanos() / 100_000);
+        }
+    }
+
     #[test]
     #[cfg(feature = "medium-ieee802154")]
     fn fill_ieee802154() {

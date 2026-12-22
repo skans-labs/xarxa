@@ -61,6 +61,7 @@ pub struct Stack<'d> {
     pub(crate) sockets: Sockets<'d>,
     #[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
     pub(crate) fragments: FragmentsBuffer,
+    ingress_limited: u32,
 }
 
 /// The stack's socket storage, one slab per socket type.
@@ -344,6 +345,10 @@ fn refill_rx(buffers: &mut Buffers, iface: &mut IfaceState<'_>, clock: &mut Cloc
         }
     }
 }
+
+/// The most frames one poll takes from an interface. Frames can arrive faster than
+/// they are processed, and the poll has to end for anything else to run.
+const INGRESS_PER_POLL: usize = 32;
 
 /// How soon [`Stack::poll`] asks to be polled again while it holds a packet back,
 /// or leaves a driver short of receive buffers, for lack of a packet buffer.
@@ -986,6 +991,7 @@ impl<'d> Stack<'d> {
             },
             #[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
             fragments: FragmentsBuffer::new(),
+            ingress_limited: 0,
         }
     }
 
@@ -1236,6 +1242,13 @@ impl<'d> Stack<'d> {
                 socket.tx_waker.wake();
             }
         }
+    }
+
+    /// How many polls took all the frames one poll may take from an interface, so
+    /// that more could be waiting. It rises when frames arrive nearly as fast as they
+    /// are processed.
+    pub fn ingress_limited(&self) -> u32 {
+        self.ingress_limited
     }
 
     /// Access the neighbor cache.
@@ -1605,7 +1618,7 @@ impl<'d> Stack<'d> {
             // its last buffer, the frame may only wait in the stack if a buffer stays
             // free for the driver.
             refill_rx(&mut self.inner.buffers, self.ifaces.get_mut(index), &mut clock);
-            loop {
+            for taken in 1.. {
                 let iface = self.ifaces.get_mut(index);
                 #[allow(unused_mut)]
                 let Some(mut buf) = iface.driver.receive() else { break };
@@ -1618,6 +1631,11 @@ impl<'d> Stack<'d> {
                     crate::packet_log::log_packet(&mut buf, packet_log_layer(medium));
                 }
                 self.process(handle, buf, now);
+                if taken == INGRESS_PER_POLL {
+                    self.ingress_limited = self.ingress_limited.saturating_add(1);
+                    clock.poll_again();
+                    break;
+                }
             }
 
             // `inner` has no user in a build with no link layer and no fragmentation.
@@ -8643,6 +8661,27 @@ pub(crate) mod test {
         tx.borrow_mut().clear();
         assert_eq!(cached_lladdr(&stack, NA_TARGET), Some(NA_LLADDR));
         (stack, rx, tx)
+    }
+
+    /// A flood never keeps `poll` from returning: it takes a bounded number of
+    /// frames, then asks to be polled again right away for the rest.
+    #[test]
+    fn test_poll_takes_a_bounded_number_of_frames() {
+        const FLOOD: usize = 1_000;
+        let (mut stack, rx, _tx) = test_stack(Medium::Ethernet);
+        let flags = NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE;
+        let frame = neighbor_advert(NA_SRC, OUR_V6, NA_TARGET, flags, Some(NA_LLADDR));
+        rx.borrow_mut().extend((0..FLOOD).map(|_| frame.clone()));
+
+        let now = Instant::ZERO;
+        let next = stack.poll(now);
+
+        assert!(!rx.borrow().is_empty(), "one poll took all {FLOOD} frames");
+        assert!(next <= now, "frames are left, and the next poll is not due");
+        assert_eq!(stack.ingress_limited(), 1);
+        while !rx.borrow().is_empty() {
+            stack.poll(now);
+        }
     }
 
     /// An advertisement for a target with no cache entry is discarded (RFC 4861

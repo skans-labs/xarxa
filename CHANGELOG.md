@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- next-header -->
 
+## Unreleased
+
+- `Stack::poll` takes at most 32 frames from an interface, then asks to be polled again, so a flood can't keep it from returning. `Stack::ingress_limited` counts how often that happened.
+- The neighbor cache is sorted, and looks at every entry only when a timer may be due. A received frame no longer costs time in proportion to the neighbors known.
+
 ## 0.15.0 - 2026-12-03
 
 This is the first _xarxa_ release. However, since I see it as the spiritual successor of _smoltcp_, this changelog lists the changes since smoltcp 0.14.0.

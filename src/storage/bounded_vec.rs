@@ -37,6 +37,12 @@ impl<T, const N: usize> BoundedVec<T, N> {
         self.inner.is_full()
     }
 
+    /// Insert `item` at `index`, or hand it back if the vector is full.
+    #[allow(dead_code)] // which builds use it depends on the features
+    pub fn insert(&mut self, index: usize, item: T) -> Result<(), T> {
+        self.inner.insert(index, item)
+    }
+
     /// Remove the item at `index`, shifting the ones after it down.
     ///
     /// # Panics
