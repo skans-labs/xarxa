@@ -8671,12 +8671,16 @@ pub(crate) mod test {
         let (mut stack, rx, _tx) = test_stack(Medium::Ethernet);
         let flags = NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE;
         let frame = neighbor_advert(NA_SRC, OUR_V6, NA_TARGET, flags, Some(NA_LLADDR));
+        let other = TestDevice::new(Medium::Ip);
+        other.install(&mut stack, HardwareAddress::Ip);
+        other.rx.borrow_mut().push_back(frame.clone());
         rx.borrow_mut().extend((0..FLOOD).map(|_| frame.clone()));
 
         let now = Instant::ZERO;
         let next = stack.poll(now);
 
-        assert!(!rx.borrow().is_empty(), "one poll took all {FLOOD} frames");
+        assert_eq!(rx.borrow().len(), FLOOD - 32);
+        assert!(other.rx.borrow().is_empty());
         assert!(next <= now, "frames are left, and the next poll is not due");
         assert_eq!(stack.ingress_limited(), 1);
         while !rx.borrow().is_empty() {

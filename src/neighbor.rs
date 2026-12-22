@@ -162,9 +162,8 @@ pub struct NeighborCache {
     /// No timer of an entry is due before this, and `None` is no timer at all. It can
     /// be early, since a refresh moves an expiry back without a look at the others.
     next_due: Option<Instant>,
-    /// Whether a resolution started since the last [`expire`](Self::expire), which
-    /// sets its timer.
-    started: bool,
+    /// A new resolution or a caller-supplied expiry needs a scan at the next poll.
+    rescan: bool,
     /// Whether a resolved neighbor may still hold a parked packet.
     resolved_parked: bool,
 }
@@ -195,7 +194,7 @@ impl NeighborCache {
         Self {
             storage: BoundedVec::new(),
             next_due: None,
-            started: false,
+            rescan: false,
             resolved_parked: false,
         }
     }
@@ -297,10 +296,10 @@ impl NeighborCache {
     /// up, and at its end, after everything that can start a resolution or fill
     /// an entry. Only the end call's deadline counts.
     pub(crate) fn expire(&mut self, clock: &mut Clock) {
-        if !self.started && self.next_due.is_none_or(|due| !clock.expired(due)) {
+        if !self.rescan && self.next_due.is_none_or(|due| !clock.expired(due)) {
             return;
         }
-        self.started = false;
+        self.rescan = false;
         let mut next_due = None;
         for entry in self.storage.iter_mut() {
             match entry.state {
@@ -319,8 +318,13 @@ impl NeighborCache {
                 // again by the poll that follows a freed buffer or room in the
                 // device.
                 State::Incomplete { retrans_at, .. } => {
-                    clock.expired(retrans_at);
-                    sooner(&mut next_due, retrans_at);
+                    // Compare only times in the forward half of the counter cycle.
+                    // A blocked probe stays due even alongside a distant expiry.
+                    if clock.expired(retrans_at) {
+                        next_due = Some(clock.now());
+                    } else {
+                        sooner(&mut next_due, retrans_at);
+                    }
                 }
                 State::Reachable {
                     hardware_addr,
@@ -451,6 +455,9 @@ impl NeighborCache {
             return Err(NotUnicast);
         }
 
+        // Without a clock, this expiry and a cached deadline may be more
+        // than half a counter cycle apart even when both compare correctly to now.
+        self.rescan = true;
         self.fill_with_expiration((iface, addr), hardware_addr, expires_at);
         Ok(())
     }
@@ -499,7 +506,7 @@ impl NeighborCache {
     fn insert_state(&mut self, key: Key, state: State) {
         match state {
             // The next `expire` sets its timer.
-            State::Started { .. } => self.started = true,
+            State::Started { .. } => self.rescan = true,
             State::Incomplete { retrans_at, .. } => sooner(&mut self.next_due, retrans_at),
             State::Reachable { expires_at, .. } => sooner(&mut self.next_due, expires_at),
             State::Stale { .. } => {}
@@ -680,7 +687,7 @@ mod test {
     #[test]
     fn neighbors_are_found_after_evictions_and_removals() {
         let mut cache = NeighborCache::new();
-        let hw = HardwareAddress::Ethernet(crate::wire::EthernetAddress([2, 0, 0, 0, 0, 1]));
+        let hw = haddr(1);
         let mut seed = 1u32;
         for step in 0..20_000u32 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -704,7 +711,7 @@ mod test {
         for known in [8u16, 128, 1_000] {
             let mut cache = NeighborCache::new();
             let key = |n: u16| (IF_0, IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n)));
-            let hw = HardwareAddress::Ethernet(crate::wire::EthernetAddress([2, 0, 0, 0, 0, 1]));
+            let hw = haddr(1);
             (0..known).for_each(|n| cache.fill(key(n), hw, Instant::ZERO));
             let start = std::time::Instant::now();
             for n in 0..100_000u32 {
@@ -785,6 +792,28 @@ mod test {
             Answer::Found(HADDR_A)
         );
         assert!(!lookup_at(&mut cache, &key(MOCK_IP_ADDR_2), Instant::from_millis(0)).found());
+    }
+
+    #[test]
+    fn arbitrary_expiry_cannot_hide_an_expired_neighbor() {
+        let mut cache = NeighborCache::new();
+        cache.fill(key(MOCK_IP_ADDR_1), HADDR_A, Instant::ZERO);
+        let past = Instant::from_millis(0x8000_0001);
+        cache.insert(IF_0, MOCK_IP_ADDR_2.into(), HADDR_B, past).unwrap();
+        cache.expire(&mut Clock::new(Instant::ZERO));
+        assert!(matches!(cache.get_state(&(IF_0, MOCK_IP_ADDR_2.into())), Some(State::Stale { .. })));
+    }
+
+    #[test]
+    fn arbitrary_expiry_cannot_hide_a_due_retry() {
+        let mut cache = NeighborCache::new();
+        cache.start_resolution((IF_0, MOCK_IP_ADDR_1.into()), true);
+        let due = next_deadline(&mut cache, Instant::ZERO);
+        let now = due + Duration::from_millis(2);
+        let future = Instant::from_millis(now.as_millis() + 0x7fff_ffff);
+        cache.insert(IF_0, MOCK_IP_ADDR_2.into(), HADDR_B, future).unwrap();
+        cache.expire(&mut Clock::new(now));
+        assert!(is_retransmit(cache.poll_retransmit(IF_0, now, &mut 0), MOCK_IP_ADDR_1));
     }
 
     #[test]
