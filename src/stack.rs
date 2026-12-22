@@ -1244,7 +1244,7 @@ impl<'d> Stack<'d> {
         }
     }
 
-    /// How many polls took all the frames one poll may take from an interface, so
+    /// How many times a poll took all the frames it may take from one interface, so
     /// that more could be waiting. It rises when frames arrive nearly as fast as they
     /// are processed.
     pub fn ingress_limited(&self) -> u32 {
